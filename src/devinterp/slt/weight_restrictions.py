@@ -73,7 +73,7 @@ def create_param_masks(
             raise ValueError(
                 f"Layer {layer} out of range (model has {n_layers} layers)."
             )
-        n_heads, _, _ = _get_model_config(model)
+        n_heads, _, _, _ = _get_model_config(model, layer=layer)
         if head >= n_heads:
             raise ValueError(f"Head {head} out of range (model has {n_heads} heads).")
         return _head_masks(model, spec, params, layer, head)
@@ -87,7 +87,7 @@ def create_param_masks(
             raise ValueError(
                 f"Layer {layer} out of range (model has {n_layers} layers)."
             )
-        _, _, n_kv = _get_model_config(model)
+        _, _, n_kv, _ = _get_model_config(model, layer=layer)
         if group >= n_kv:
             raise ValueError(
                 f"Group {group} out of range (model has {n_kv} KV heads/groups)."
@@ -176,19 +176,28 @@ def _count_layers(params: dict[str, torch.nn.Parameter], spec: dict) -> int:
     return layer
 
 
-def _get_model_config(model: torch.nn.Module) -> tuple[int, int, int]:
-    """Extract n_heads, d_model, n_kv from model config."""
+def _get_model_config(
+    model: torch.nn.Module, layer: int | None = None
+) -> tuple[int, int, int, int]:
+    """Extract n_heads, d_model, n_kv, head_dim from model config."""
     if is_transformer_lens_model(model):
         cfg = model.cfg  # pyright: ignore[reportAttributeAccessIssue]
         n_heads: int = cfg.n_heads
         d_model: int = cfg.d_model
         n_kv: int = getattr(cfg, "n_key_value_heads", None) or n_heads
+        head_dim: int = getattr(cfg, "d_head", None) or (d_model // n_heads)
     else:
         cfg = model.config  # pyright: ignore[reportAttributeAccessIssue]
-        n_heads = cfg.num_attention_heads
+        per_layer = getattr(cfg, "per_layer_config", None)
+        if per_layer is not None and len(per_layer) > 0:
+            layer_cfg = per_layer[layer] if layer is not None else per_layer[0]
+        else:
+            layer_cfg = cfg
+        n_heads = getattr(layer_cfg, "num_attention_heads", None) or cfg.num_attention_heads
         d_model = cfg.hidden_size
-        n_kv = getattr(cfg, "num_key_value_heads", None) or n_heads
-    return n_heads, d_model, n_kv
+        n_kv = getattr(layer_cfg, "num_key_value_heads", None) or n_heads
+        head_dim = getattr(layer_cfg, "head_dim", None) or (d_model // n_heads)
+    return n_heads, d_model, n_kv, head_dim
 
 
 def _select_component(
@@ -229,9 +238,9 @@ def _head_masks(
     head: int,
 ) -> ParamMasks:
     """Build per-element boolean masks for a single attention head."""
-    n_heads, d_model, n_kv = _get_model_config(model)
-    hd = d_model // n_heads
+    n_heads, _, n_kv, hd = _get_model_config(model, layer=layer)
     kv_head = head * n_kv // n_heads
+    is_tl = is_transformer_lens_model(model)
     prefix = f"{spec['layer_prefixes'][0]}.{layer}."
 
     head_params = spec.get("head_params", {})
@@ -261,7 +270,7 @@ def _head_masks(
             q, kv = mask.split([q_size, 2 * kv_size])
             q.view(n_heads, hd)[head] = True
             kv.view(2, n_kv, hd)[:, kv_head] = True
-        elif axis_size in (n_kv * hd, n_kv):
+        elif (is_tl and axis_size == n_kv) or (not is_tl and axis_size == n_kv * hd):
             # Separate K/V projection for GQA models
             mask.view(n_kv, -1)[kv_head] = True
         else:
@@ -292,8 +301,7 @@ def _group_masks(
     group index ranges from 0 to n_kv - 1. For MHA models (n_kv == n_heads),
     this is equivalent to a single head.
     """
-    n_heads, d_model, n_kv = _get_model_config(model)
-    hd = d_model // n_heads
+    n_heads, _, n_kv, hd = _get_model_config(model, layer=layer)
     prefix = f"{spec['layer_prefixes'][0]}.{layer}."
 
     head_params = spec.get("head_params", {})
